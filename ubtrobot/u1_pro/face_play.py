@@ -1,0 +1,819 @@
+"""UBTECH U1 Pro facial expression arbiter for manual and x-hooks state playback.
+
+Unlike LCD-screen robots that loop video files indefinitely, U1 Pro drives a
+25-DOF physical bionic silicone face through discrete, finite-duration vendor
+preset motions (`/robo/audio/call/play_action`) sharing the single `u1_action`
+queue with `expression`, `head`, and native `tts`.
+
+`U1FaceArbiter` keeps pure state and timing rules free of ROS 2 dependencies so
+all arbitration, cooldown, delayed stage preemption, speech-end grace, and
+manual-priority behaviors can be unit-tested offline with a deterministic clock
+and scheduler. Backend RPCs (`play_auto` / `cancel_auto`) are strictly executed
+outside `U1FaceArbiter._lock` so ROS subscription callbacks (`playback_state`)
+never block behind synchronous service calls on the same callback group.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import math
+import threading
+import time
+from typing import Any, Callable
+
+
+HOOKS = (
+    "on_kws_wakeup",
+    "on_hearing",
+    "on_thinking",
+    "on_speaking",
+    "on_error",
+    "on_idle",
+)
+# Hooks during which VAD `on_hearing` must yield (matches AgiBot A3: the robot's
+# own speech or active turn processing must not re-trigger listening faces).
+BUSY_HOOKS = ("on_thinking", "on_speaking", "on_error")
+STAGE_RANK = {
+    "on_idle": 0,
+    "on_hearing": 1,
+    "on_kws_wakeup": 2,
+    "on_thinking": 3,
+    "on_speaking": 4,
+    "on_error": 5,
+}
+
+OFF_CHOICE = "off"
+DEFAULT_EFFECTS: dict[str, str] = {
+    "on_kws_wakeup": OFF_CHOICE,
+    "on_hearing": "gaze",
+    "on_thinking": "thinking",
+    "on_speaking": "smile",
+    "on_error": "confused",
+    "on_idle": "blink",
+}
+
+DEFAULT_COOLDOWN_SEC = 2.5
+DEFAULT_MIN_PREEMPT_SEC = 1.0
+DEFAULT_MANUAL_HOLD_SEC = 10.0
+DEFAULT_ERROR_HOLD_SEC = 3.0
+DEFAULT_SPEECH_END_GRACE_SEC = 0.4
+AUTO_STALE_TIMEOUT_SEC = 20.0
+TURN_STAGE_TIMEOUT_SEC = 60.0
+SPEECH_IDLE_FALLBACK_SEC = 15.0
+SPEECH_MAX_NO_IDLE_SEC = 60.0
+MAX_SPEECH_STREAM_RESCHEDULES = 150
+
+
+def _start_timer(delay: float, callback: Callable[[], None]) -> None:
+    """Run *callback* on a daemon timer; swallow and log unexpected exceptions."""
+    def fire() -> None:
+        try:
+            callback()
+        except Exception as exc:
+            print(f"[face_play] scheduled callback failed: {exc}", flush=True)
+
+    timer = threading.Timer(max(0.0, float(delay)), fire)
+    timer.daemon = True
+    timer.start()
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _require_float(value: Any, name: str, *, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number in [{minimum}, {maximum}]")
+    numeric = float(value)
+    if not minimum <= numeric <= maximum:
+        raise ValueError(f"{name} must be within [{minimum}, {maximum}]")
+    return numeric
+
+
+def normalize_effect_choice(
+    value: Any,
+    hook: str,
+    available: dict[str, tuple[str, str]],
+    *,
+    strict: bool,
+) -> str | None:
+    """Normalize one hook's configured expression name; return None when disabled."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"face_play {hook} expression must be a string")
+    cleaned = value.strip().lower()
+    if cleaned in ("", OFF_CHOICE, "none", "disabled"):
+        return None
+    if cleaned in available:
+        return cleaned
+    if strict:
+        raise ValueError(f"face_play {hook} expression {value!r} is not in available catalog")
+    return None
+
+
+def parse_face_play_config(
+    raw: dict[str, Any] | None,
+    available: dict[str, tuple[str, str]],
+    *,
+    base: dict[str, Any] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Validate and merge initial `config.yaml` or runtime Canvas `config` updates."""
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError("face_play config must be an object")
+    source = dict(raw or {})
+    current = dict(base) if base is not None else {
+        "auto_enabled": True,
+        "cooldown_sec": DEFAULT_COOLDOWN_SEC,
+        "min_preempt_sec": DEFAULT_MIN_PREEMPT_SEC,
+        "manual_hold_sec": DEFAULT_MANUAL_HOLD_SEC,
+        "error_hold_sec": DEFAULT_ERROR_HOLD_SEC,
+        "speech_end_grace_sec": DEFAULT_SPEECH_END_GRACE_SEC,
+        "effects": {
+            hook: normalize_effect_choice(expr, hook, available, strict=False)
+            for hook, expr in DEFAULT_EFFECTS.items()
+        },
+    }
+
+    if "auto_enabled" in source:
+        current["auto_enabled"] = _require_bool(source["auto_enabled"], "auto_enabled")
+    if "cooldown_sec" in source:
+        current["cooldown_sec"] = _require_float(
+            source["cooldown_sec"], "cooldown_sec", minimum=0.5, maximum=30.0
+        )
+    if "min_preempt_sec" in source:
+        current["min_preempt_sec"] = _require_float(
+            source["min_preempt_sec"], "min_preempt_sec", minimum=0.3, maximum=15.0
+        )
+    if "manual_hold_sec" in source:
+        current["manual_hold_sec"] = _require_float(
+            source["manual_hold_sec"], "manual_hold_sec", minimum=0.0, maximum=120.0
+        )
+    if "error_hold_sec" in source:
+        current["error_hold_sec"] = _require_float(
+            source["error_hold_sec"], "error_hold_sec", minimum=0.5, maximum=30.0
+        )
+    if "speech_end_grace_sec" in source:
+        current["speech_end_grace_sec"] = _require_float(
+            source["speech_end_grace_sec"], "speech_end_grace_sec", minimum=0.0, maximum=5.0
+        )
+
+    effects = dict(current["effects"])
+    nested_effects = source.get("effects")
+    if nested_effects is not None:
+        if not isinstance(nested_effects, dict):
+            raise ValueError("face_play effects must be a mapping of hook -> expression")
+        for hook, expr in nested_effects.items():
+            if hook not in HOOKS:
+                raise ValueError(f"unknown face_play hook: {hook!r}")
+            effects[hook] = normalize_effect_choice(expr, hook, available, strict=strict)
+
+    # Canvas configSchema also exposes flat top-level fields (`on_thinking`, etc.).
+    for hook in HOOKS:
+        if hook in source:
+            effects[hook] = normalize_effect_choice(source[hook], hook, available, strict=strict)
+
+    current["effects"] = effects
+    return current
+
+
+class U1FaceArbiter:
+    """Thread-safe state expression arbiter for U1 Pro's 25-DOF physical face.
+
+    Key invariants:
+    - Automatic `x-hooks` never move servos unless the card was explicitly started
+      on the Canvas (`set_canvas_active(..., True)`).
+    - Explicit manual calls (`face_play.play`, `expression.play`, `head.play`,
+      or native `tts.speak`) always take priority: active manual actions are never
+      interrupted, and automatic hooks yield for `manual_hold_sec` afterwards.
+    - Synchronous vendor RPCs (`play_auto`, `cancel_auto`) are never invoked while
+      holding `self._lock`, preventing ROS callback-group deadlocks when playback
+      completion events arrive concurrently with stage preemption.
+    - Agent Core turn-end `on_idle` and perception TTS playback-end `on_idle` are
+      tracked separately alongside live audio-stream activity (`is_speech_playing`),
+      so an LLM turn finishing before TTS audio finishes never prematurely clears
+      `speaking` or fires a mid-sentence closing blink.
+    """
+
+    HOOKS = HOOKS
+    BUSY_HOOKS = BUSY_HOOKS
+
+    def __init__(
+        self,
+        backend: Any,
+        available: dict[str, tuple[str, str]],
+        config: dict[str, Any] | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        schedule: Callable[[float, Callable[[], None]], None] | None = None,
+    ):
+        self.backend = backend
+        self.available = dict(available)
+        self._clock = clock
+        self._schedule = schedule or _start_timer
+        self._lock = threading.Lock()
+        self._settings = parse_face_play_config(config, self.available, strict=False)
+        self._instances: set[str] = set()
+        self.canvas_active = False
+
+        self.showing: str | None = None
+        self.showing_expression: str | None = None
+        self.active_vendor_uuid: str | None = None
+        self._in_flight: dict[str, Any] | None = None
+        self._finished_uuids: deque[str] = deque(maxlen=32)
+
+        self._speaking = False
+        self._turn_open = False
+        self._speech_open = False
+        self._turn_thinking_until = float("-inf")
+        self._turn_had_face = False
+        self._manual_until = float("-inf")
+        self._error_until = float("-inf")
+        self._last_hook_at: dict[str, float] = {}
+        self._last_auto_at = float("-inf")
+
+        self._op_seq = 0
+        self.speech_seq = 0
+        self._turn_seq = 0
+        self._speech_turn_seq = 0
+        self.error_seq = 0
+        self.pending_seq = 0
+        self.skipped = 0
+        self.triggered = 0
+        self.last_skip_reason: str | None = None
+
+    @property
+    def speaking(self) -> bool:
+        with self._lock:
+            return self._speaking
+
+    def configure(self, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._settings = parse_face_play_config(
+                updates, self.available, base=self._settings, strict=True
+            )
+            if not self._settings["auto_enabled"]:
+                self._op_seq += 1
+                self._in_flight = None
+                self.pending_seq += 1
+                self.speech_seq += 1
+                self.error_seq += 1
+                self._speaking = False
+                self._turn_open = False
+                self._speech_open = False
+                self._turn_thinking_until = float("-inf")
+                self._turn_had_face = False
+                self._error_until = float("-inf")
+                if self.showing and self.showing != "manual":
+                    self.showing = None
+                    self.showing_expression = None
+                    self.active_vendor_uuid = None
+            return self._public_config_locked()
+
+    def set_canvas_active(self, active: bool, instance_id: str | None = None) -> bool:
+        key = str(instance_id or "").strip() or "default"
+        with self._lock:
+            if active:
+                self._instances.add(key)
+            else:
+                if instance_id:
+                    self._instances.discard(key)
+                else:
+                    self._instances.clear()
+            self.canvas_active = bool(self._instances)
+            if not self.canvas_active:
+                self._op_seq += 1
+                self._in_flight = None
+                self.pending_seq += 1
+                self.speech_seq += 1
+                self.error_seq += 1
+                self._speaking = False
+                self._turn_open = False
+                self._speech_open = False
+                self._turn_thinking_until = float("-inf")
+                self._turn_had_face = False
+                self._error_until = float("-inf")
+                if self.showing and self.showing != "manual":
+                    self.showing = None
+                    self.showing_expression = None
+                    self.active_vendor_uuid = None
+            return self.canvas_active
+
+    def prepare_manual_play(self) -> None:
+        """Invalidate any in-flight or delayed automatic hook before manual queueing."""
+        with self._lock:
+            self._op_seq += 1
+            self._in_flight = None
+            self.pending_seq += 1
+
+    def note_manual_play(self, expression_name: str, vendor_uuid: str | None = None) -> None:
+        with self._lock:
+            now = self._clock()
+            self._op_seq += 1
+            self._in_flight = None
+            self.pending_seq += 1
+            self.error_seq += 1
+            self._turn_thinking_until = float("-inf")
+            self._turn_had_face = False
+            self._error_until = float("-inf")
+            self._manual_until = now + self._settings["manual_hold_sec"]
+            if vendor_uuid and vendor_uuid in self._finished_uuids:
+                self.showing = None
+                self.showing_expression = None
+                self.active_vendor_uuid = None
+            else:
+                self.showing = "manual"
+                self.showing_expression = expression_name
+                self.active_vendor_uuid = vendor_uuid
+
+    def note_cancelled(self) -> None:
+        with self._lock:
+            self._op_seq += 1
+            self._in_flight = None
+            self.pending_seq += 1
+            self.error_seq += 1
+            self._turn_thinking_until = float("-inf")
+            self._turn_had_face = False
+            self._error_until = float("-inf")
+            self.showing = None
+            self.showing_expression = None
+            self.active_vendor_uuid = None
+
+    def on_playback_finished(self, vendor_uuid: str | None, _success: bool = True) -> None:
+        if not vendor_uuid:
+            return
+        with self._lock:
+            self._finished_uuids.append(vendor_uuid)
+            if self.active_vendor_uuid == vendor_uuid:
+                self.active_vendor_uuid = None
+                self.showing = None
+                self.showing_expression = None
+
+    def on_hook(
+        self,
+        hook: str,
+        *,
+        error: bool = False,
+        after_speech: bool = False,
+    ) -> dict[str, Any]:
+        if hook not in self.HOOKS:
+            raise ValueError(f"face_play: unknown hook {hook!r}")
+        with self._lock:
+            plan = self._decide_on_hook_locked(hook, error=error, after_speech=after_speech)
+        return self._execute_plan(plan)
+
+    def release_after_speech(self, seq: int, _retries: int = 0) -> dict[str, Any]:
+        with self._lock:
+            if seq != self.speech_seq or not self._speaking:
+                return self._skip_locked("speech_continued")
+            now = self._clock()
+            if self._is_backend_speaking(now) and _retries < MAX_SPEECH_STREAM_RESCHEDULES:
+                retry_delay = max(
+                    0.2,
+                    self._settings["speech_end_grace_sec"] or DEFAULT_SPEECH_END_GRACE_SEC,
+                )
+                self._schedule(
+                    retry_delay,
+                    lambda seq=seq, r=_retries + 1: self.release_after_speech(seq, r),
+                )
+                return self._skip_locked("speech_still_playing")
+            plan = self._decide_finish_speech_locked(seq)
+        return self._execute_plan(plan)
+
+    def info(self) -> dict[str, Any]:
+        with self._lock:
+            now = self._clock()
+            self._sync_auto_state_locked(self.backend.active_auto(now))
+            return {
+                "canvas_active": self.canvas_active,
+                "showing": self.showing,
+                "showing_expression": self.showing_expression,
+                "speaking": self._speaking,
+                "manual_hold": self._in_manual_hold_locked(now),
+                "error_hold": now < self._error_until,
+                "triggered": self.triggered,
+                "skipped": self.skipped,
+                "last_skip_reason": self.last_skip_reason,
+                "config": self._public_config_locked(),
+            }
+
+    # -- Scheduled callbacks (acquire `_lock` only for decision, never RPC) ----
+
+    def _run_delayed_hook(self, seq: int, hook: str) -> dict[str, Any]:
+        with self._lock:
+            if seq != self.pending_seq or not self.canvas_active or not self._settings["auto_enabled"]:
+                return self._skip_locked("superseded")
+            plan = self._decide_apply_hook_locked(hook)
+        return self._execute_plan(plan)
+
+    def _error_expired(self, seq: int) -> dict[str, Any]:
+        with self._lock:
+            if seq != self.error_seq:
+                return {"state": "skipped", "reason": "superseded"}
+            self._error_until = float("-inf")
+            if not self.canvas_active or not self._settings["auto_enabled"]:
+                return {"state": "skipped", "reason": "inactive"}
+            if self._speaking and self._settings["effects"].get("on_speaking"):
+                plan = self._decide_apply_hook_locked("on_speaking")
+            else:
+                return {"state": "idle"}
+        return self._execute_plan(plan)
+
+    def _settled_thinking_timer(self, seq: int) -> dict[str, Any]:
+        with self._lock:
+            if seq != self.pending_seq or not self.canvas_active or not self._settings["auto_enabled"]:
+                return self._skip_locked("superseded")
+            now = self._clock()
+            if self._speaking or now < self._error_until or self.backend.is_manual_busy():
+                return self._skip_locked("superseded")
+            active_auto = self._effective_active_auto_locked(now)
+            if active_auto is None or active_auto.get("hook") != "on_thinking":
+                return self._skip_locked("already_idle")
+            plan = self._decide_play_idle_if_configured_locked(now, preempt=True)
+        return self._execute_plan(plan)
+
+    def _speech_idle_fallback(self, seq: int) -> dict[str, Any]:
+        """Self-heal `_speaking` if one of the paired `on_idle` hooks was dropped."""
+        with self._lock:
+            if seq != self.speech_seq or not self._speaking:
+                return {"state": "skipped", "reason": "superseded"}
+            now = self._clock()
+            if self._is_backend_speaking(now):
+                self._schedule(
+                    5.0,
+                    lambda seq=seq: self._speech_idle_fallback(seq),
+                )
+                return {"state": "skipped", "reason": "speech_still_playing"}
+            plan = self._decide_finish_speech_locked(seq)
+        return self._execute_plan(plan)
+
+    # -- Lock-free plan executor (caller MUST NOT hold `self._lock`) -----------
+
+    def _execute_plan(self, plan: tuple) -> dict[str, Any]:
+        kind = plan[0]
+        if kind == "return":
+            return plan[1]
+        if kind == "cancel_auto":
+            expected_uuid = plan[2] if len(plan) > 2 else None
+            outcome = self.backend.cancel_auto(expected_vendor_uuid=expected_uuid)
+            if outcome.get("state") == "error":
+                return outcome
+            return plan[1]
+        if kind != "play_auto":
+            raise AssertionError(f"unknown arbiter plan: {kind!r}")
+
+        _, op_seq, hook, expr_name, action_code, preempt, now = plan
+        outcome = self.backend.play_auto(
+            expr_name,
+            action_code,
+            hook,
+            preempt=preempt,
+            stale_after_s=AUTO_STALE_TIMEOUT_SEC,
+            abort_if=lambda: self._op_seq != op_seq,
+        )
+        orphan_uuid: str | None = None
+        with self._lock:
+            if self._in_flight and self._in_flight.get("op_seq") == op_seq:
+                self._in_flight = None
+            if not outcome.get("accepted"):
+                return self._skip_locked(str(outcome.get("reason") or "rejected"))
+            vendor_uuid = outcome.get("vendor_uuid")
+            if (
+                self._op_seq != op_seq
+                or not self.canvas_active
+                or not self._settings["auto_enabled"]
+            ):
+                if vendor_uuid and not self.backend.is_manual_busy():
+                    orphan_uuid = vendor_uuid
+                res = self._skip_locked("superseded")
+            else:
+                self._last_hook_at[hook] = now
+                self._last_auto_at = now
+                self._turn_had_face = hook != "on_idle"
+                self.triggered += 1
+                if vendor_uuid and vendor_uuid in self._finished_uuids:
+                    self.showing = None
+                    self.showing_expression = None
+                    self.active_vendor_uuid = None
+                else:
+                    self.showing = hook
+                    self.showing_expression = expr_name
+                    self.active_vendor_uuid = vendor_uuid
+                if hook == "on_error":
+                    hold = self._settings["error_hold_sec"]
+                    self._error_until = now + hold
+                    self.error_seq += 1
+                    seq = self.error_seq
+                    self._schedule(hold, lambda seq=seq: self._error_expired(seq))
+                res = {
+                    "state": "playing",
+                    "hook": hook,
+                    "expression": expr_name,
+                    "action_code": action_code,
+                    "preempted": preempt,
+                    "vendor_uuid": vendor_uuid,
+                }
+        if orphan_uuid is not None:
+            self.backend.cancel_auto(expected_vendor_uuid=orphan_uuid)
+        return res
+
+    # -- Decision helpers (caller MUST hold `self._lock`) ----------------------
+
+    def _public_config_locked(self) -> dict[str, Any]:
+        return {
+            "auto_enabled": self._settings["auto_enabled"],
+            "cooldown_sec": self._settings["cooldown_sec"],
+            "min_preempt_sec": self._settings["min_preempt_sec"],
+            "manual_hold_sec": self._settings["manual_hold_sec"],
+            "error_hold_sec": self._settings["error_hold_sec"],
+            "speech_end_grace_sec": self._settings["speech_end_grace_sec"],
+            "effects": {
+                hook: (expr or OFF_CHOICE)
+                for hook, expr in self._settings["effects"].items()
+            },
+        }
+
+    def _is_backend_speaking(self, now: float) -> bool:
+        checker = getattr(self.backend, "is_speech_playing", None)
+        return bool(checker(now)) if callable(checker) else False
+
+    def _sync_auto_state_locked(self, active_auto: dict[str, Any] | None) -> None:
+        if self.showing not in (None, "manual") and active_auto is None and self._in_flight is None:
+            self.showing = None
+            self.showing_expression = None
+            self.active_vendor_uuid = None
+
+    def _effective_active_auto_locked(self, now: float) -> dict[str, Any] | None:
+        active = self.backend.active_auto(now)
+        self._sync_auto_state_locked(active)
+        if active is not None:
+            return active
+        if self._in_flight is not None:
+            return dict(self._in_flight)
+        return None
+
+    def _in_manual_hold_locked(self, now: float) -> bool:
+        hold_sec = self._settings["manual_hold_sec"]
+        if hold_sec <= 0:
+            return False
+        sibling_last = self.backend.last_manual_at()
+        sibling_until = sibling_last + hold_sec if math.isfinite(sibling_last) else float("-inf")
+        return now < max(self._manual_until, sibling_until)
+
+    def _decide_on_hook_locked(
+        self,
+        hook: str,
+        *,
+        error: bool = False,
+        after_speech: bool = False,
+    ) -> tuple:
+        if not self.canvas_active:
+            return ("return", self._skip_locked("card_not_started"))
+        if not self._settings["auto_enabled"]:
+            return ("return", self._skip_locked("auto_disabled"))
+
+        now = self._clock()
+        effects = self._settings["effects"]
+        if hook == "on_thinking":
+            self._turn_seq += 1
+            self._turn_open = True
+            if not self._speaking:
+                self._speech_open = False
+            self._turn_thinking_until = now + TURN_STAGE_TIMEOUT_SEC
+        elif hook == "on_speaking":
+            self._turn_thinking_until = float("-inf")
+            self.speech_seq += 1
+            self._speech_turn_seq = self._turn_seq
+            will_track = bool(
+                effects.get("on_speaking")
+                or effects.get("on_idle")
+                or (error and effects.get("on_error"))
+            )
+            self._speaking = will_track
+            self._speech_open = will_track
+            if will_track:
+                seq = self.speech_seq
+                self._schedule(
+                    SPEECH_MAX_NO_IDLE_SEC,
+                    lambda seq=seq: self._speech_idle_fallback(seq),
+                )
+            if error and effects.get("on_error"):
+                hook = "on_error"
+
+        if hook == "on_idle":
+            if after_speech:
+                self._speech_open = False
+                return self._schedule_or_finish_speech_locked(now)
+            self._turn_thinking_until = float("-inf")
+            if self._speaking:
+                if self._turn_open and (self._speech_open or self._is_backend_speaking(now)):
+                    # Both an Agent Core turn and a TTS utterance were active; this
+                    # first unmarked `on_idle` closes one producer while the other is
+                    # still in flight (e.g. Core finished `_one_turn` while TTS keeps
+                    # speaking, or TTS finished just before Core's `finally:`).
+                    self._turn_open = False
+                    seq = self.speech_seq
+                    self._schedule(
+                        SPEECH_IDLE_FALLBACK_SEC,
+                        lambda seq=seq: self._speech_idle_fallback(seq),
+                    )
+                    return ("return", self._skip_locked("turn_end_while_speaking"))
+                self._speech_open = False
+                self._turn_open = False
+                return self._schedule_or_finish_speech_locked(now)
+            self._turn_open = False
+            self._speech_open = False
+            return self._decide_turn_end_locked()
+
+        return self._decide_apply_hook_locked(hook)
+
+    def _schedule_or_finish_speech_locked(self, now: float) -> tuple:
+        seq = self.speech_seq
+        grace = self._settings["speech_end_grace_sec"]
+        if grace <= 0 and not self._is_backend_speaking(now):
+            return self._decide_finish_speech_locked(seq)
+        delay = grace if grace > 0 else DEFAULT_SPEECH_END_GRACE_SEC
+        self._schedule(delay, lambda seq=seq: self.release_after_speech(seq))
+        return ("return", {"state": "scheduled", "hook": "on_idle", "speech_seq": seq})
+
+    def _decide_apply_hook_locked(self, hook: str) -> tuple:
+        now = self._clock()
+        expr_name = self._settings["effects"].get(hook)
+        if not expr_name or expr_name not in self.available:
+            return ("return", self._skip_locked("unconfigured"))
+
+        if self.backend.is_manual_busy():
+            return ("return", self._skip_locked("vendor_action_busy"))
+
+        if hook != "on_error" and self._in_manual_hold_locked(now):
+            return ("return", self._skip_locked("manual_hold"))
+
+        if hook != "on_error" and now < self._error_until:
+            return ("return", self._skip_locked("error_hold"))
+
+        active_auto = self._effective_active_auto_locked(now)
+        current_hook = active_auto.get("hook") if active_auto else None
+        current_expr = active_auto.get("expression") if active_auto else None
+
+        if hook == "on_hearing" and (
+            self._speaking
+            or now < self._turn_thinking_until
+            or self.showing in self.BUSY_HOOKS
+            or current_hook in self.BUSY_HOOKS
+        ):
+            return ("return", self._skip_locked("busy_state"))
+
+        if active_auto is not None and current_expr == expr_name:
+            return ("return", self._skip_locked("already_playing"))
+
+        last_this_hook = self._last_hook_at.get(hook)
+        if last_this_hook is not None and now - last_this_hook < self._settings["cooldown_sec"]:
+            return ("return", self._skip_locked("cooldown"))
+
+        preempt = False
+        if active_auto is not None:
+            new_rank = STAGE_RANK.get(hook, 0)
+            # Once `error_hold_sec` has expired, a lingering `on_error` preset no
+            # longer outranks `on_speaking` / `on_thinking` transitions.
+            if current_hook == "on_error" and now >= self._error_until:
+                old_rank = 0
+            else:
+                old_rank = STAGE_RANK.get(str(current_hook or ""), 0)
+            if new_rank <= old_rank:
+                return ("return", self._skip_locked("auto_action_active"))
+            started_at = float(active_auto.get("started_at", now))
+            elapsed = max(0.0, now - started_at)
+            min_preempt = self._settings["min_preempt_sec"]
+            if elapsed < min_preempt:
+                self.pending_seq += 1
+                seq = self.pending_seq
+                delay = min_preempt - elapsed
+                self._schedule(delay, lambda seq=seq, h=hook: self._run_delayed_hook(seq, h))
+                return (
+                    "return",
+                    {
+                        "state": "scheduled",
+                        "hook": hook,
+                        "expression": expr_name,
+                        "delay_s": round(delay, 3),
+                    },
+                )
+            preempt = True
+        else:
+            if hook in ("on_hearing", "on_idle") and (
+                now - self._last_auto_at < self._settings["cooldown_sec"]
+            ):
+                return ("return", self._skip_locked("cooldown"))
+
+        action_code, _label = self.available[expr_name]
+        self.pending_seq += 1
+        self._op_seq += 1
+        op_seq = self._op_seq
+        self._in_flight = {
+            "op_seq": op_seq,
+            "hook": hook,
+            "expression": expr_name,
+            "started_at": now,
+        }
+        return ("play_auto", op_seq, hook, expr_name, action_code, preempt, now)
+
+    def _decide_finish_speech_locked(self, seq: int) -> tuple:
+        if seq != self.speech_seq:
+            return ("return", self._skip_locked("speech_continued"))
+        self._speaking = False
+        self._speech_open = False
+        if self._speech_turn_seq != self._turn_seq:
+            return ("return", self._skip_locked("newer_turn"))
+        self._turn_open = False
+        self._turn_had_face = False
+        if not self.canvas_active or not self._settings["auto_enabled"]:
+            return ("return", self._skip_locked("inactive"))
+        now = self._clock()
+        if now < self._error_until:
+            return ("return", self._skip_locked("error_hold"))
+        if self.backend.is_manual_busy() or self._in_manual_hold_locked(now):
+            return ("return", self._skip_locked("manual_hold"))
+        # Cancel any not-yet-fired delayed `on_speaking` transition if speech already ended.
+        self.pending_seq += 1
+        active_auto = self._effective_active_auto_locked(now)
+        if active_auto is not None:
+            if active_auto.get("hook") == "on_speaking":
+                return ("return", self._skip_locked("let_speaking_finish"))
+            if active_auto.get("hook") == "on_thinking":
+                return self._decide_settle_thinking_on_idle_locked(now, active_auto)
+            return ("return", self._skip_locked("auto_action_active"))
+        return self._decide_play_idle_if_configured_locked(now, preempt=False)
+
+    def _decide_turn_end_locked(self) -> tuple:
+        now = self._clock()
+        if now < self._error_until:
+            return ("return", self._skip_locked("error_hold"))
+        if self.backend.is_manual_busy() or self._in_manual_hold_locked(now):
+            self._turn_had_face = False
+            return ("return", self._skip_locked("manual_hold"))
+        self.pending_seq += 1
+        active_auto = self._effective_active_auto_locked(now)
+        if active_auto is not None:
+            if active_auto.get("hook") == "on_thinking":
+                self._turn_had_face = False
+                return self._decide_settle_thinking_on_idle_locked(now, active_auto)
+            return ("return", self._skip_locked("auto_action_active"))
+        if not self._turn_had_face:
+            return ("return", self._skip_locked("already_idle"))
+        self._turn_had_face = False
+        return self._decide_play_idle_if_configured_locked(now, preempt=False)
+
+    def _decide_settle_thinking_on_idle_locked(
+        self, now: float, active_auto: dict[str, Any]
+    ) -> tuple:
+        """End a lingering 7.3 s `thinking` animation when a non-speech or ultra-short turn ends."""
+        started_at = float(active_auto.get("started_at", now))
+        elapsed = max(0.0, now - started_at)
+        min_preempt = self._settings["min_preempt_sec"]
+        idle_expr = self._settings["effects"].get("on_idle")
+        if idle_expr and idle_expr in self.available:
+            if elapsed < min_preempt:
+                self.pending_seq += 1
+                seq = self.pending_seq
+                delay = min_preempt - elapsed
+                self._schedule(
+                    delay,
+                    lambda seq=seq: self._settled_thinking_timer(seq),
+                )
+                return (
+                    "return",
+                    {"state": "scheduled", "hook": "on_idle", "delay_s": round(delay, 3)},
+                )
+            return self._decide_play_idle_if_configured_locked(now, preempt=True)
+        self._op_seq += 1
+        self._in_flight = None
+        self.showing = None
+        self.showing_expression = None
+        self.active_vendor_uuid = None
+        return ("cancel_auto", {"state": "stopped", "hook": "on_idle"}, active_auto.get("vendor_uuid"))
+
+    def _decide_play_idle_if_configured_locked(self, now: float, *, preempt: bool) -> tuple:
+        expr_name = self._settings["effects"].get("on_idle")
+        if not expr_name or expr_name not in self.available:
+            return ("return", self._skip_locked("unconfigured"))
+        last_idle = self._last_hook_at.get("on_idle")
+        if last_idle is not None and now - last_idle < self._settings["cooldown_sec"]:
+            return ("return", self._skip_locked("cooldown"))
+        action_code, _label = self.available[expr_name]
+        self._op_seq += 1
+        op_seq = self._op_seq
+        self._in_flight = {
+            "op_seq": op_seq,
+            "hook": "on_idle",
+            "expression": expr_name,
+            "started_at": now,
+        }
+        return ("play_auto", op_seq, "on_idle", expr_name, action_code, preempt, now)
+
+    def _skip_locked(self, reason: str) -> dict[str, Any]:
+        self.skipped += 1
+        self.last_skip_reason = reason
+        return {"state": "skipped", "reason": reason}

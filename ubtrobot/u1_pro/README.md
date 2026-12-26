@@ -10,6 +10,7 @@
 部署服务使用 `restart: always`，用于主机或 Docker daemon 重启后自动恢复驱动；运维人员手动停止容器后，Docker 会在 daemon 重启时再次启动它。若需临时停用，应通过部署编排管理该服务，而不是依赖 `docker stop` 保持停机。
 - `tts`：通过 U1 SDK `play_text` 进行文本播报，支持打断和 ACP 异步完成回报。真机音量服务不纳入本驱动能力。
 - `expression`、`head`：通过 SDK `play_action` 播放声明的动作名称。动作提交后以 ACP 关联播放结果；`interrupt`/`stop` 会调用 SDK 中断服务。两张卡共享同一个动作执行队列。
+- `face_play`：仿生面部表情播放与对话状态自动联动卡片。既支持 `list`/`play`/`cancel` 手动查看与播放预设表情（ACP 异步回报），也在画布开启智能控制后通过 `x-hooks`（`on_kws_wakeup`、`on_hearing`、`on_thinking`、`on_speaking`、`on_error`、`on_idle`）随 Agent 对话阶段自动触发微表情（默认：聆听→`gaze`、思考→`thinking`、说话→`smile`、异常→`confused`、收尾→`blink`；可在卡片设置面板修改或关闭）。内置状态防抖、最小抢占停留时长、多句播报收尾宽限与手动优先仲裁：未在画布启动时不响应钩子；手动调用 `face_play.play`、`expression.play`、`head.play` 或原生 `tts.speak` 时自动抢占后台钩子并在保护窗口内让路；`cancel`/`stop` 仅打断本卡片触发的动作，不干扰正在执行的 `tts` 或 `head` 动作。
 - `system_controls`：统一控制 `wakeup`、`wakeup_followup` 和 `visual_behavior` 三个固件行为开关。
 - `camera_left`、`camera_right`：打开 SDK video stream，并分别订阅 domain `2` 的 `/sensor/camera/left_eye/color/raw`、`/sensor/camera/right_eye/color/raw`，转换后输出 JPEG。SDK 共享内存视频流没有选择左右眼的参数；只有元数据明确标记了对应眼睛时，才会将环形缓冲帧作为该眼的备用输入，避免把一幅画面伪装成左右两路。
 
@@ -28,6 +29,6 @@
 ## 本地检查
 
 ```bash
-PYTHONPATH=ubtrobot/u1_pro python3 -m unittest discover -s ubtrobot/u1_pro -p 'test_*.py' -v
+PYTHONPATH=.:ubtrobot/u1_pro python3 -m unittest discover -s ubtrobot/u1_pro -p 'test_*.py' -v
 python3 scripts/check_service_yml.py ubtrobot/u1_pro
 ```

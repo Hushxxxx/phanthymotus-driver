@@ -7,6 +7,7 @@ management call. The robot's public ROS graph provides useful contracts:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import mmap
 import os
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from common.vendor_runtime import action_schema, jsonable, tool
+import face_play as u1_face_play
 
 
 SERVICE_TIMEOUT = 10.0
@@ -35,6 +37,7 @@ SPEAKER_QUEUE_DEPTH = 25
 SPEAKER_INPUT_QUEUE_DEPTH = SPEAKER_QUEUE_DEPTH
 SPEAKER_PULSE_MAX_LEAD_MS = 80
 SPEAKER_WRITER_STALL_TIMEOUT = 2.0
+SPEAKER_ACTIVE_WINDOW_S = 0.25
 CAMERA_FRAME_TIMEOUT = 3.0
 CAMERA_RIGHT_RETRY_TIMEOUT = 5.0
 MIC_TOPIC = "/sys/device/audio_in/raw"
@@ -1010,6 +1013,8 @@ class U1Nodes:
 
     def close_speaker_subscription(self) -> None:
         self._speaker_forwarding = False
+        self._speaker_last_frame_at = float("-inf")
+        self._speaker_playing_until = float("-inf")
         if self._speaker_subscription is not None:
             self.core.destroy_subscription(self._speaker_subscription)
             self._speaker_subscription = None
@@ -1089,13 +1094,17 @@ class U1Nodes:
                 break
             self._speaker_writer_last_progress = time.monotonic()
             pending_until = max(pending_until, time.monotonic()) + duration
+            self._speaker_playing_until = pending_until
 
     @staticmethod
     def _mark_pulse_failed(nodes, error: str) -> None:
         nodes._speaker_playback_error = str(error)[:160]
         nodes._speaker_forwarding = False
+        nodes._speaker_last_frame_at = float("-inf")
+        nodes._speaker_playing_until = float("-inf")
 
     def _stop_pulse_output(self) -> None:
+        self._speaker_playing_until = float("-inf")
         process = self._speaker_process
         self._speaker_process = None
         if process is None:
@@ -1212,6 +1221,8 @@ class U1Nodes:
             output.uuid = self._speaker_uuid
             output.data.data = list(stereo)
             self._speaker_publisher.publish(output)
+        if raw:
+            self._speaker_last_frame_at = time.monotonic()
         self._speaker_frames += 1
 
     @staticmethod
@@ -1406,12 +1417,73 @@ class SpeakerPlugin:
 class AudioPlugin:
     PREFIX = "tts"
 
-    def __init__(self, nodes: U1Nodes):
+    def __init__(self, nodes: U1Nodes, *, clock=time.monotonic):
         self.nodes = nodes
+        self._clock = clock
         self.running = False
+        # `_rpc_lock` serializes mutations and service calls on the vendor's
+        # single global action controller (`play_action`, `play_text`, `interrupt`),
+        # while leaf `_lock` protects in-memory `_active` state without ever waiting
+        # on ROS RPCs so subscription callbacks return immediately.
+        self._rpc_lock = threading.Lock()
         self._lock = threading.Lock()
         self._active: dict | None = None
+        self._recent_results: OrderedDict[str, dict] = OrderedDict()
+        self._last_manual_at: float = float("-inf")
+        self._completion_listeners = []
         self.nodes.add_playback_listener(self._on_playback_state)
+
+    def add_completion_listener(self, listener) -> None:
+        self._completion_listeners.append(listener)
+
+    def _notify_completion_listeners(self, active: dict, success: bool, data: dict) -> None:
+        for listener in list(self._completion_listeners):
+            try:
+                listener(active, success, data)
+            except Exception as exc:
+                print(f"[U1 playback] completion listener failed: {str(exc)[:160]}", flush=True)
+
+    def cancel_auto(self, expected_vendor_uuid: str | None = None) -> dict:
+        return self.stop_owned(
+            "face_play",
+            auto_only=True,
+            expected_vendor_uuid=expected_vendor_uuid,
+        )
+
+    def is_manual_busy(self) -> bool:
+        with self._lock:
+            return bool(self._active and not self._active.get("auto"))
+
+    def last_manual_at(self) -> float:
+        with self._lock:
+            return self._last_manual_at
+
+    def is_speech_playing(self, now: float | None = None) -> bool:
+        current = self._clock() if now is None else now
+        with self._lock:
+            if self._active and self._active.get("kind") == "play_text":
+                return True
+        if not getattr(self.nodes, "_speaker_forwarding", False):
+            return False
+        audio_queue = getattr(self.nodes, "_speaker_audio_queue", None)
+        if audio_queue is not None and not audio_queue.empty():
+            return True
+        playing_until = float(getattr(self.nodes, "_speaker_playing_until", float("-inf")))
+        if current < playing_until:
+            return True
+        last_frame = float(getattr(self.nodes, "_speaker_last_frame_at", float("-inf")))
+        return (current - last_frame) < SPEAKER_ACTIVE_WINDOW_S
+
+    def active_auto(self, now: float | None = None) -> dict | None:
+        current = self._clock() if now is None else now
+        with self._lock:
+            active = self._active
+            if not active or not active.get("auto"):
+                return None
+            started_at = float(active.get("started_at", current))
+            if current - started_at > u1_face_play.AUTO_STALE_TIMEOUT_SEC:
+                return None
+            return dict(active)
 
     def get_tool(self):
         actions = {
@@ -1435,69 +1507,251 @@ class AudioPlugin:
         return {"state": "ready"}
 
     def stop(self):
-        with self._lock:
-            active = self._active
-            self._active = None
-        result = {"state": "idle"}
+        with self._rpc_lock:
+            with self._lock:
+                active = self._active
+                self._active = None
+                self.running = False
+            result = {"state": "idle"}
+            if active:
+                try:
+                    result["interrupt"] = self.nodes.trigger_call("interrupt")
+                except Exception as exc:
+                    result["interrupt_error"] = str(exc)
         if active:
-            try:
-                result["interrupt"] = self.nodes.trigger_call("interrupt")
-            except Exception as exc:
-                result["interrupt_error"] = str(exc)
-            finally:
+            if not active.get("auto"):
                 _acp_notify(active["action_id"], "cancelled", {"state": "cancelled", "action_id": active["action_id"]}, active["tool_name"])
-        self.running = False
+            self._notify_completion_listeners(active, False, {"state_name": "CANCELLED"})
         return result
 
-    def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
+    def _interrupt_active(self, active: dict) -> tuple[dict, bool]:
+        """Interrupt under the RPC lock and leave the action tracked on failure."""
+        response = self.nodes.trigger_call("interrupt")
+        if _vendor_request_failed(response):
+            raise RuntimeError(str(response.get("message") or "U1 Pro rejected interrupt"))
         with self._lock:
-            if self._active:
-                return {"state": "error", "message": "another U1 Pro audio action is active", "action_id": self._active["action_id"]}
-            vendor_uuid = str(uuid.uuid4())
-            vendor_payload = dict(payload)
-            vendor_payload["uuid"] = vendor_uuid
-            self._active = {"action_id": action_id, "vendor_uuid": vendor_uuid, "kind": kind, "tool_name": tool_name}
-        try:
-            result = self.nodes.string_call(kind, vendor_payload)
-        except Exception as exc:
+            if self._active is not active:
+                return response, False
+            self._active = None
+        return response, True
+
+    def stop_owned(
+        self,
+        tool_name: str,
+        *,
+        auto_only: bool = False,
+        expected_vendor_uuid: str | None = None,
+    ) -> dict:
+        """Interrupt active playback only if owned by *tool_name* (sibling-safe)."""
+        with self._rpc_lock:
             with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
-            _acp_notify(action_id, "error", {"state": "error", "message": str(exc)}, tool_name)
-            raise
-        # Some vendor services report rejection in their normal response
-        # envelope instead of raising. Do not leave the action barrier active
-        # when that happens, because no matching playback event may follow.
-        if _vendor_request_failed(result):
+                active = self._active
+                if not active or active.get("tool_name") != tool_name:
+                    return {"state": "idle", "interrupted": False}
+                if auto_only and not active.get("auto"):
+                    return {"state": "busy", "interrupted": False}
+                if expected_vendor_uuid is not None and active.get("vendor_uuid") != expected_vendor_uuid:
+                    return {"state": "idle", "interrupted": False}
+            try:
+                response, cancelled = self._interrupt_active(active)
+            except Exception as exc:
+                return {"state": "error", "interrupted": False, "interrupt_error": str(exc)}
+        if not cancelled:
+            return {"state": "idle", "interrupted": True, "interrupt": response}
+        if not active.get("auto"):
+            _acp_notify(
+                active["action_id"],
+                "cancelled",
+                {"state": "cancelled", "action_id": active["action_id"]},
+                active["tool_name"],
+            )
+        self._notify_completion_listeners(active, False, {"state_name": "CANCELLED"})
+        return {"state": "idle", "interrupted": True, "interrupt": response}
+
+    def play_auto(
+        self,
+        expression_name: str,
+        legacy_action: str,
+        hook: str,
+        *,
+        preempt: bool = False,
+        stale_after_s: float = u1_face_play.AUTO_STALE_TIMEOUT_SEC,
+        abort_if=None,
+    ) -> dict:
+        """Queue a non-ACP background `x-hooks` expression without blocking manual tools."""
+        preempted = None
+        settled_early = None
+        early_result: dict | None = None
+        rpc_failed_reason: str | None = None
+        final_uuid = ""
+        with self._rpc_lock:
+            if abort_if is not None and abort_if():
+                return {"accepted": False, "reason": "superseded"}
+            now = self._clock()
             with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active = None
-            message = str(result.get("message") or result.get("error") or "vendor rejected the request")
-            error = {"state": "error", "message": message[:512], "action_id": action_id}
+                active = self._active
+                if active is not None:
+                    if not active.get("auto"):
+                        return {"accepted": False, "reason": "vendor_action_busy"}
+                    age = now - float(active.get("started_at", now))
+                    if not preempt and age < stale_after_s:
+                        return {"accepted": False, "reason": "auto_action_active"}
+            if active is not None:
+                try:
+                    _, interrupted = self._interrupt_active(active)
+                except Exception as exc:
+                    return {"accepted": False, "reason": f"interrupt_failed: {str(exc)[:160]}"}
+                if interrupted:
+                    preempted = active
+            with self._lock:
+                vendor_uuid = str(uuid.uuid4())
+                action_id = f"auto_{hook}_{vendor_uuid[:8]}"
+                vendor_payload = {"action": str(legacy_action), "uuid": vendor_uuid}
+                self._active = {
+                    "action_id": action_id,
+                    "vendor_uuid": vendor_uuid,
+                    "kind": "play_action",
+                    "tool_name": "face_play",
+                    "auto": True,
+                    "hook": hook,
+                    "expression": expression_name,
+                    "started_at": self._clock(),
+                }
+            try:
+                result = self.nodes.string_call("play_action", vendor_payload)
+            except Exception as exc:
+                with self._lock:
+                    if self._active and self._active["action_id"] == action_id:
+                        self._active = None
+                rpc_failed_reason = f"rpc_failed: {str(exc)[:160]}"
+                result = None
+            else:
+                if _vendor_request_failed(result):
+                    with self._lock:
+                        if self._active and self._active["action_id"] == action_id:
+                            self._active = None
+                    message = str(result.get("message") or result.get("error") or "vendor_rejected")
+                    rpc_failed_reason = message[:160]
+                else:
+                    returned_uuid = _vendor_action_uuid(result)
+                    final_uuid = returned_uuid or vendor_uuid
+                    with self._lock:
+                        early_result = self._recent_results.pop(final_uuid, None)
+                        if self._active and self._active["action_id"] == action_id:
+                            if returned_uuid:
+                                self._active["vendor_uuid"] = returned_uuid
+                            if early_result is not None:
+                                settled_early = self._active
+                                self._active = None
+        if preempted is not None:
+            self._notify_completion_listeners(preempted, False, {"state_name": "PREEMPTED"})
+        if settled_early is not None and early_result is not None:
+            self._finish_active_action(settled_early, early_result)
+        if rpc_failed_reason is not None:
+            return {"accepted": False, "reason": rpc_failed_reason}
+        return {"accepted": True, "action_id": action_id, "vendor_uuid": final_uuid, "request": result}
+
+    def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
+        preempted_auto = None
+        settled_early = None
+        early_result: dict | None = None
+        rpc_exc: Exception | None = None
+        vendor_failed_msg: str | None = None
+        result = None
+        with self._rpc_lock:
+            with self._lock:
+                active = self._active
+                if active is not None and not active.get("auto"):
+                    return {"state": "error", "message": "another U1 Pro audio action is active", "action_id": active["action_id"]}
+            if active is not None:
+                try:
+                    _, interrupted = self._interrupt_active(active)
+                except Exception as exc:
+                    return {"state": "error", "message": f"U1 Pro interrupt failed: {str(exc)[:160]}", "action_id": action_id}
+                if interrupted:
+                    preempted_auto = active
+            with self._lock:
+                now = self._clock()
+                vendor_uuid = str(uuid.uuid4())
+                vendor_payload = dict(payload)
+                vendor_payload["uuid"] = vendor_uuid
+                self._last_manual_at = now
+                self._active = {
+                    "action_id": action_id,
+                    "vendor_uuid": vendor_uuid,
+                    "kind": kind,
+                    "tool_name": tool_name,
+                    "auto": False,
+                    "started_at": now,
+                }
+            try:
+                result = self.nodes.string_call(kind, vendor_payload)
+            except Exception as exc:
+                with self._lock:
+                    if self._active and self._active["action_id"] == action_id:
+                        self._active = None
+                rpc_exc = exc
+            else:
+                # Some vendor services report rejection in their normal response
+                # envelope instead of raising. Do not leave the action barrier active
+                # when that happens, because no matching playback event may follow.
+                if _vendor_request_failed(result):
+                    with self._lock:
+                        if self._active and self._active["action_id"] == action_id:
+                            self._active = None
+                    vendor_failed_msg = str(result.get("message") or result.get("error") or "vendor rejected the request")
+                else:
+                    returned_uuid = _vendor_action_uuid(result)
+                    final_uuid = returned_uuid or vendor_uuid
+                    with self._lock:
+                        early_result = self._recent_results.pop(final_uuid, None)
+                        if self._active and self._active["action_id"] == action_id:
+                            if returned_uuid:
+                                self._active["vendor_uuid"] = returned_uuid
+                            if early_result is not None:
+                                settled_early = self._active
+                                self._active = None
+        if preempted_auto is not None:
+            self._notify_completion_listeners(preempted_auto, False, {"state_name": "PREEMPTED"})
+        if settled_early is not None and early_result is not None:
+            self._finish_active_action(settled_early, early_result)
+        if rpc_exc is not None:
+            _acp_notify(action_id, "error", {"state": "error", "message": str(rpc_exc)}, tool_name)
+            raise rpc_exc
+        if vendor_failed_msg is not None:
+            error = {"state": "error", "message": vendor_failed_msg[:512], "action_id": action_id}
             _acp_notify(action_id, "error", error, tool_name)
-            raise RuntimeError(message)
-        returned_uuid = _vendor_action_uuid(result)
-        if returned_uuid:
-            with self._lock:
-                if self._active and self._active["action_id"] == action_id:
-                    self._active["vendor_uuid"] = returned_uuid
+            raise RuntimeError(vendor_failed_msg)
         return {"state": "queued", "action_id": action_id, "request": result}
+
+    def _finish_active_action(self, active: dict, data: dict) -> None:
+        state_name = str(data.get("state_name") or data.get("state") or "").upper()
+        failed = state_name == "FAILED" or data.get("success") is False
+        success = not failed and (data.get("success") is True or state_name == "COMPLETED")
+        status = "completed" if success else "error"
+        if not active.get("auto"):
+            _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
+        self._notify_completion_listeners(active, success, data)
 
     def _on_playback_state(self, event: dict) -> None:
         data = _event_data(event)
         if data.get("phase") != "result":
             return
-        event_uuid = data.get("uuid")
+        event_uuid = str(data.get("uuid") or "").strip()
+        if not event_uuid:
+            return
         with self._lock:
             active = self._active
-            if not active or not event_uuid or event_uuid != active["vendor_uuid"]:
+            if not active or event_uuid != active["vendor_uuid"]:
+                # Buffer unmatched results briefly: the firmware adapter can assign
+                # its own UUID and publish `phase="result"` before `string_call` returns.
+                self._recent_results[event_uuid] = dict(data)
+                self._recent_results.move_to_end(event_uuid)
+                while len(self._recent_results) > 32:
+                    self._recent_results.popitem(last=False)
                 return
             self._active = None
-        state_name = str(data.get("state_name") or data.get("state") or "").upper()
-        failed = state_name == "FAILED" or data.get("success") is False
-        success = not failed and (data.get("success") is True or state_name == "COMPLETED")
-        status = "completed" if success else "error"
-        _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
+        self._finish_active_action(active, data)
 
     def dispatch(self, action, args):
         if action == "start":
@@ -1876,7 +2130,7 @@ class ExpressionPlugin:
 
     def stop(self):
         self.running = False
-        return self.audio.stop()
+        return self.audio.stop_owned(self.PREFIX)
 
     def dispatch(self, action, args):
         if action == "start":
@@ -1894,6 +2148,245 @@ class ExpressionPlugin:
             with self.audio._lock:
                 active = dict(self.audio._active) if self.audio._active else None
             return {"state": "ready" if self.running else "idle", "active": active}
+        return None
+
+
+class FacePlayPlugin:
+    """State-linked bionic facial expression card (`face_play`) with `x-hooks` arbitration.
+
+    Mirrors AgiBot A3's `face_play` contract (`list`, `play`, `cancel`, `info`,
+    and hidden `effect` bindings under `x-hooks`), adapted for U1 Pro's 25-DOF
+    physical facial servos and shared `u1_action` motion queue.
+    """
+
+    PREFIX = "face_play"
+    HOOK_TITLES = {
+        "on_kws_wakeup": ("唤醒表情", "触发唤醒词时自动播放的表情（off 为不触发）"),
+        "on_hearing": ("聆听表情", "检测到用户开口说话时自动播放的表情（思考/说话期间自动抑制）"),
+        "on_thinking": ("思考表情", "Agent 开始思考回合时自动播放的表情"),
+        "on_speaking": ("说话表情", "语音播报开始时自动播放的表情（配合感知 TTS → speaker 边说边动）"),
+        "on_error": ("异常表情", "Agent 请求异常或报错播报时自动播放的表情"),
+        "on_idle": ("收尾空闲表情", "播报或回合结束时自动播放的自然收尾表情"),
+    }
+
+    def __init__(
+        self,
+        audio: AudioPlugin,
+        plugin_config: dict[str, Any] | None = None,
+        motion_catalog: dict[str, dict[str, Any]] | None = None,
+        catalog_available: bool = False,
+        *,
+        clock=time.monotonic,
+        schedule=None,
+    ):
+        self.audio = audio
+        self.expressions = dict(ExpressionPlugin.EXPRESSIONS)
+        if catalog_available:
+            self.expressions = {
+                name: value
+                for name, value in self.expressions.items()
+                if motion_catalog and value[0] in motion_catalog
+            }
+        self.arbiter = u1_face_play.U1FaceArbiter(
+            audio,
+            self.expressions,
+            plugin_config,
+            clock=clock,
+            schedule=schedule,
+        )
+        self.audio.add_completion_listener(self._on_playback_complete)
+
+    def _on_playback_complete(self, active: dict, success: bool, _data: dict) -> None:
+        if active.get("tool_name") == self.PREFIX:
+            self.arbiter.on_playback_finished(active.get("vendor_uuid"), success)
+
+    def _config_schema(self) -> dict:
+        choices = [u1_face_play.OFF_CHOICE] + sorted(self.expressions)
+        defaults = self.arbiter.info()["config"]
+        hook_props = {}
+        for hook in u1_face_play.HOOKS:
+            title, desc = self.HOOK_TITLES[hook]
+            default_val = defaults["effects"].get(hook, u1_face_play.OFF_CHOICE)
+            if default_val not in choices:
+                default_val = u1_face_play.OFF_CHOICE
+            hook_props[hook] = {
+                "type": "string",
+                "title": title,
+                "description": desc,
+                "enum": choices,
+                "default": default_val,
+                "scope": "shared",
+            }
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "auto_enabled": {
+                    "type": "boolean",
+                    "title": "启用对话状态自动联动",
+                    "description": "开启智能控制后，随思考、说话、收尾与异常状态自动触发预设表情。",
+                    "default": defaults["auto_enabled"],
+                    "scope": "shared",
+                },
+                **hook_props,
+                "cooldown_sec": {
+                    "type": "number",
+                    "title": "同状态冷却时间（秒）",
+                    "description": "防止实体面部舵机短时间重复触发。",
+                    "minimum": 0.5,
+                    "maximum": 30.0,
+                    "default": defaults["cooldown_sec"],
+                    "scope": "shared",
+                },
+                "manual_hold_sec": {
+                    "type": "number",
+                    "title": "手动表情优先保持（秒）",
+                    "description": "手动调用表情、头部动作或原生 TTS 后，自动状态表情让路的时长。",
+                    "minimum": 0.0,
+                    "maximum": 120.0,
+                    "default": defaults["manual_hold_sec"],
+                    "scope": "shared",
+                },
+            },
+        }
+
+    def get_tool(self) -> dict:
+        actions = {
+            "start": ([], "启用 U1 Pro 表情播放与对话状态自动联动卡片（启动本身不触发舵机动作）。"),
+            "list": ([], "列出固件可用预设表情（名称、动作 ID、中文说明）及当前状态联动配置。"),
+            "play": (["name"], "手动播放指定预设表情；手动触发后保护窗口内自动状态表情让路，完成后经 ACP 回报。"),
+            "cancel": ([], "打断本卡片当前正在播放的表情（不会干扰其他卡片正在执行的 tts 或 head 动作）。"),
+            "interrupt": ([], "立即打断本卡片当前正在播放的表情。"),
+            "stop": ([], "停止本卡片及对话状态自动表情联动；若本卡片有动作正在播放则一并打断。"),
+            "info": ([], "查询卡片启用状态、当前动作队列及状态表情仲裁统计。"),
+        }
+        name_prop: dict[str, Any] = {
+            "type": "string",
+            "description": "预设表情名称（可先通过 list 查看），如 smile、thinking、blink、confused。",
+        }
+        if self.expressions:
+            name_prop["enum"] = sorted(self.expressions)
+            name_prop["oneOf"] = [
+                {"const": key, "title": f"{self.expressions[key][1]} ({key})"}
+                for key in sorted(self.expressions)
+            ]
+        schema = action_schema(actions, {
+            "name": name_prop,
+            "action_id": {"type": "string", "description": "可选的 ACP 动作关联 ID；未提供时自动生成 UUID。"},
+        })
+        schema["x-completion"] = {"actions": ["play"], "timeout": 120}
+        schema["x-resource"] = VENDOR_ACTION_RESOURCE
+        # `effect` is intentionally omitted from the LLM-visible `action` enum
+        # and `x-action-params`, matching AgiBot A3's FacePlayPlugin contract.
+        schema["x-hooks"] = {
+            hook: {"action": "effect", "params": {"hook_id": hook}}
+            for hook in u1_face_play.HOOKS
+        }
+        definition = tool(
+            self.PREFIX,
+            "actuator",
+            "U1 Pro 仿生面部表情播放与对话状态自动联动：支持手动播放预设表情，也可在开启智能控制后通过 x-hooks "
+            "随思考、说话、空闲与异常状态自动做出微表情（手动表情、头部动作与原生 TTS 优先）。",
+            schema,
+        )
+        definition["configSchema"] = self._config_schema()
+        return definition
+
+    def start(self):
+        # `DriverBundle.start_all()` runs at container boot; keep `canvas_active`
+        # false until Agent Core explicitly dispatches `start` for a Canvas card.
+        return {"state": "idle"}
+
+    def stop(self):
+        self.arbiter.set_canvas_active(False)
+        self.arbiter.note_cancelled()
+        return self.audio.stop_owned(self.PREFIX)
+
+    def _list_expressions(self) -> list[dict[str, str]]:
+        return [
+            {"name": key, "motion_id": self.expressions[key][0], "label": self.expressions[key][1]}
+            for key in sorted(self.expressions)
+        ]
+
+    def dispatch(self, action, args):
+        if action == "start":
+            self.arbiter.set_canvas_active(True, args.get("instance_id"))
+            return {"state": "ready", **self.arbiter.info()}
+        if action == "stop":
+            still_active = self.arbiter.set_canvas_active(False, args.get("instance_id"))
+            stopped = {"interrupted": False}
+            if not still_active:
+                self.arbiter.note_cancelled()
+                stopped = self.audio.stop_owned(self.PREFIX)
+            if stopped.get("state") == "error":
+                return stopped
+            return {
+                "state": "ready" if still_active else "idle",
+                "interrupted": bool(stopped.get("interrupted")),
+            }
+        if action in ("cancel", "interrupt"):
+            self.arbiter.note_cancelled()
+            stopped = self.audio.stop_owned(self.PREFIX)
+            if stopped.get("state") == "error":
+                return stopped
+            info = self.arbiter.info()
+            return {
+                "state": "ready" if info["canvas_active"] else "idle",
+                "interrupted": bool(stopped.get("interrupted")),
+            }
+        if action == "config":
+            clean = {
+                k: v for k, v in args.items()
+                if not str(k).startswith("_") and k != "instance_id"
+            }
+            applied = self.arbiter.configure(clean)
+            if not applied["auto_enabled"]:
+                stopped = self.audio.cancel_auto()
+                if stopped.get("state") == "error":
+                    return {**stopped, "config": applied}
+            info = self.arbiter.info()
+            return {"state": "ready" if info["canvas_active"] else "idle", "config": applied}
+        if action == "list":
+            info = self.arbiter.info()
+            return {
+                "state": "ready" if info["canvas_active"] else "idle",
+                "expressions": self._list_expressions(),
+                "config": info["config"],
+            }
+        if action == "play":
+            name = str(args.get("name") or args.get("expression") or "").strip().lower()
+            if name not in self.expressions:
+                raise ValueError("face_play.play requires one of the declared expression names")
+            legacy_action, _motion_name = self.expressions[name]
+            action_id = str(args.get("action_id") or uuid.uuid4())[:128]
+            self.arbiter.prepare_manual_play()
+            queued = self.audio._queue("play_action", {"action": legacy_action}, action_id, self.PREFIX)
+            if queued.get("state") == "queued":
+                returned_uuid = _vendor_action_uuid(queued.get("request") or {})
+                with self.audio._lock:
+                    vendor_uuid = (
+                        self.audio._active.get("vendor_uuid")
+                        if self.audio._active and self.audio._active.get("action_id") == action_id
+                        else returned_uuid
+                    )
+                self.arbiter.note_manual_play(name, vendor_uuid)
+            return queued
+        if action == "effect":
+            hook = str(args.get("hook_id") or "").strip()
+            return self.arbiter.on_hook(
+                hook,
+                error=args.get("error") is True,
+                after_speech=args.get("after_speech") is True,
+            )
+        if action == "info":
+            with self.audio._lock:
+                active = dict(self.audio._active) if self.audio._active else None
+            info = self.arbiter.info()
+            return {
+                "state": "ready" if info["canvas_active"] else "idle",
+                "active": active,
+                **info,
+            }
         return None
 
 class _SystemSwitchPlugin:
@@ -2046,7 +2539,7 @@ class HeadPlugin:
 
     def stop(self):
         self.running = False
-        return self.audio.stop()
+        return self.audio.stop_owned(self.PREFIX)
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2118,8 +2611,10 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
     catalog_available = hasattr(nodes, "motion_catalog")
     camera_left = EyeCameraPlugin(nodes, "left")
     camera_right = EyeCameraPlugin(nodes, "right")
+    face_play_cfg = (config.get("plugins") or {}).get("face_play") if isinstance(config, dict) else None
     plugins = [_LifecyclePlugin(nodes), MicPlugin(nodes), SpeakerPlugin(nodes), audio,
                ExpressionPlugin(audio, motion_catalog, catalog_available),
+               FacePlayPlugin(audio, face_play_cfg, motion_catalog, catalog_available),
                HeadPlugin(audio, motion_catalog, catalog_available),
                SystemControlsPlugin(nodes),
                camera_left, camera_right]
